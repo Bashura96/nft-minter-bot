@@ -1,6 +1,8 @@
 // mint.js — universal mint engine: detect fn → price → gas → simulate → send → report
 import { ethers } from 'ethers';
-import { getProvider, explorerUrl } from './chains.js';
+import { getProvider, explorerUrl, CHAIN_IDS } from './chains.js';
+import { calcFees, estimateGasLimit, loadGasConfig } from './gas.js';
+import { fireWithBump } from './broadcast.js';
 import { detectSeadrop, buildSeadropMint, buildAllowListMint, getAllowlistRoot, getMintMechanisms, tokenStatus } from './seadrop.js';
 import { checkAllowlist } from './allowlist.js';
 import { getEligibleLists, pickBestList, buildScatterMint } from './scatter.js';
@@ -54,32 +56,168 @@ async function detectMintFunction(contract, signer, amount) {
   throw new Error('no recognized mint function');
 }
 
-// Estimate gas with a 20% buffer and derive EIP-1559 fees with headroom.
-async function autoGas(provider, txRequest) {
-  const feeData = await provider.getFeeData();
-  let gasLimit;
-  try {
-    gasLimit = (await provider.estimateGas(txRequest)) * 120n / 100n;
-  } catch (e) {
-    throw new Error(`gas estimate failed (likely revert): ${e.shortMessage || e.message}`);
-  }
+// Fee dihitung di gas.js (satu-satunya sumber rumus) — autoGas/forceGas di
+// sini hanya memasangkan gasLimit dengan fee itu. Jangan tulis rumus fee
+// lain di file ini.
+// Estimate gas dengan buffer GAS_LIMIT_BUFFER (default x1.25); kalau estimate
+// revert (mis. sale belum buka), pakai GAS_LIMIT_FALLBACK.
+async function autoGas(provider, txRequest, cfg = loadGasConfig()) {
+  const { gasLimit } = await estimateGasLimit(provider, txRequest, cfg);
+  return { gasLimit, ...(await calcFees(provider, cfg)) };
+}
 
-  // Legacy-fee chains (no maxFeePerGas): use gasPrice.
-  if (feeData.maxFeePerGas == null) {
-    const gasPrice = feeData.gasPrice ?? ethers.parseUnits('1', 'gwei');
-    return { gasLimit, gasPrice };
-  }
-
-  const priorityFee = feeData.maxPriorityFeePerGas
-    ? feeData.maxPriorityFeePerGas * 110n / 100n
-    : ethers.parseUnits('1.5', 'gwei');
-  const base = feeData.maxFeePerGas;
-  const maxFee = base * 2n + priorityFee;
-  return { gasLimit, maxPriorityFeePerGas: priorityFee, maxFeePerGas: maxFee };
+// Force gas: fee yang SAMA dengan autoGas, tapi NO estimateGas (revert di
+// stage yang belum buka) dan limit tetap GAS_LIMIT_FALLBACK. Dipakai hanya
+// oleh prefire force mode, di mana tx di-sign sebelum stage-nya buka.
+export async function forceGas(provider, cfg = loadGasConfig()) {
+  return { gasLimit: cfg.gasLimitFallback, ...(await calcFees(provider, cfg)) };
 }
 
 function parseRevert(e) {
   return e?.shortMessage || e?.reason || e?.info?.error?.message || e?.message || 'unknown revert';
+}
+
+// Static-call the tx before it costs anything. Throws "simulation revert: …".
+export async function simulateTx(provider, txRequest) {
+  try {
+    await provider.call(txRequest);
+  } catch (e) {
+    throw new Error(`simulation revert: ${parseRevert(e)}`);
+  }
+}
+
+// Emit 'sent', wait for the receipt, build the standard mint result and emit
+// 'done'. Shared by the live mint paths and prefire.firePrepared.
+export async function waitAndReport(tx, { contract, chain, amount, fnLabel, priceEth }, onEvent = () => {}) {
+  onEvent({ stage: 'sent', hash: tx.hash, explorer: explorerUrl(chain, tx.hash) });
+  const receipt = await tx.wait();
+  const result = {
+    contract,
+    chain,
+    amount,
+    fn: fnLabel,
+    priceEth,
+    hash: tx.hash,
+    block: receipt.blockNumber,
+    gasUsed: receipt.gasUsed.toString(),
+    status: receipt.status === 1 ? 'success' : 'reverted',
+    explorer: explorerUrl(chain, tx.hash),
+  };
+  onEvent({ stage: 'done', ...result });
+  return result;
+}
+
+// Build the unsigned mint transaction (to/data/value) for a target.
+// SeaDrop-managed tokens use mintPublic/mintAllowList; everything else uses
+// the detected generic mint function + on-chain price reader. Returns the
+// tx request plus a human label, the price, and stage metadata used by
+// prefire to decide whether a not-yet-open mint may be force-prepared:
+//   kind: 'allowlist' | 'public' | 'generic'
+//   active: whether the stage/window is open right now (null for generic)
+//   dropConfigured: for 'public', whether a public drop is configured at all
+//     (startTime/mintPrice/endTime non-zero). An unconfigured drop reports
+//     active=true vacuously, so this flag — not `active` — is the force gate.
+// opts.allowInactive: when true, return the built tx even when its stage is
+// not open yet instead of throwing (prefire); when false (mintOne) keep the
+// exact current behavior and throw on an inactive stage.
+export async function buildMintTxRequest(target, signer, provider, amount, onEvent = () => {}, opts = {}) {
+  // Prefer Seadrop path when the token is Seadrop-managed.
+  const sd = await detectSeadrop(target.contract, provider);
+  let txRequest;
+  let fnLabel;
+  let price;
+  let kind;
+  let active = null;
+  let dropConfigured = false;
+  let startTime = null;
+  let endTime = null;
+
+  if (sd.version) {
+    // Allowlist-first: if this drop has a merkle allowlist AND this wallet is on
+    // it, mint via mintAllowList (allowlist price/window). Otherwise fall back to
+    // the public drop. This avoids blasting mintPublic while an allowlist-only
+    // window is open (which would revert and burn gas).
+    const root = await getAllowlistRoot(sd.seadrop, target.contract, provider);
+    const al = await checkAllowlist(sd.seadrop, target.contract, signer.address, provider, root);
+
+    if (al.eligible) {
+      const built = await buildAllowListMint({
+        seadropAddr: sd.seadrop,
+        nftContract: target.contract,
+        quantity: amount,
+        mintParams: al.mintParams,
+        proof: al.proof,
+        provider,
+      });
+      onEvent({ stage: 'allowlist', eligible: true, wallet: signer.address });
+      if (!built.active && !opts.allowInactive) {
+        throw new Error(
+          `seadrop ${sd.version} allowlist: belum aktif (buka ${fmtWIB(built.startTime)}, tutup ${built.endTime ? fmtWIB(built.endTime) : 'tanpa batas'})`,
+        );
+      }
+      txRequest = { to: built.to, from: signer.address, data: built.data, value: built.value };
+      fnLabel = `seadrop ${sd.version} mintAllowList × ${amount}`;
+      price = built.value;
+      kind = 'allowlist';
+      active = built.active;
+      startTime = built.startTime;
+      endTime = built.endTime;
+      dropConfigured = true; // merkle root + wallet entry exist
+    } else {
+      // Not on the merkle allowlist. Some drops gate via signed/token-gated
+      // mints (eligibility off-chain, needs OpenSea's signature) — warn so the
+      // user isn't misled into thinking a public fallback covers their spot.
+      if (al.hasAllowlist) {
+        onEvent({ stage: 'allowlist', eligible: false, reason: al.reason, wallet: signer.address });
+      } else {
+        const mech = await getMintMechanisms(sd.seadrop, target.contract, provider);
+        // "Signed" means a signed STAGE is configured (getSignedDrop), not
+        // merely that a signer is registered — SeaDrop v2 keeps the signer
+        // registry even for public-only drops (Job #3), and warning 'signed'
+        // there would steer the job away from the public path.
+        if (mech.signedStage || mech.tokenGated.length) {
+          const kind2 = mech.signedStage ? 'signed (butuh signature OpenSea)' : 'token-gated';
+          onEvent({ stage: 'allowlist', eligible: false, wallet: signer.address, reason: `${kind2} — fallback ke public` });
+        }
+      }
+      const built = await buildSeadropMint({
+        seadropAddr: sd.seadrop,
+        nftContract: target.contract,
+        minter: signer.address,
+        quantity: amount,
+        provider,
+      });
+      if (!built.active && !opts.allowInactive) {
+        const st = await tokenStatus(target.contract, provider);
+        throw new Error(
+          `seadrop ${sd.version}: public mint belum aktif (buka ${fmtWIB(built.drop.startTime)}, tutup ${built.drop.endTime ? fmtWIB(built.drop.endTime) : 'tanpa batas'}, maxSupply=${st.maxSupply ?? '?'})`,
+        );
+      }
+      txRequest = { to: built.to, from: signer.address, data: built.data, value: built.value };
+      fnLabel = `seadrop ${sd.version} mintPublic × ${amount}`;
+      price = built.value;
+      kind = 'public';
+      active = built.active;
+      startTime = built.drop.startTime;
+      endTime = built.drop.endTime;
+      dropConfigured = built.drop.startTime > 0 || built.drop.mintPrice > 0n || built.drop.endTime > 0;
+    }
+  } else {
+    const fn = await detectMintFunction(target.contract, signer, amount);
+    price = await detectPrice(target.contract, provider, amount);
+    const name = fn.sig.split('(')[0];
+    const iface = new ethers.Interface([`function ${fn.sig} payable`]);
+    const data = iface.encodeFunctionData(name, buildArgs(fn, signer.address, amount));
+    txRequest = { to: target.contract, from: signer.address, data, value: price };
+    fnLabel = `${fn.sig} × ${amount}`;
+    kind = 'generic';
+    active = null;
+    // Generic mints have no stage config to read; a detected fn + a readable
+    // price is the "configured" signal (the force gate for non-SeaDrop).
+    dropConfigured = true;
+  }
+
+  return { txRequest, fnLabel, price, kind, active, dropConfigured, startTime, endTime };
 }
 
 // Mint one target with one wallet. `onEvent` receives progress updates for UIs.
@@ -104,109 +242,48 @@ export async function mintOne(target, wallet, onEvent = () => {}, opts = {}) {
     return await mintOpenseaDrop(target, signer, provider, amount, onEvent, opts);
   }
 
-  // Prefer Seadrop path when the token is Seadrop-managed.
-  const sd = await detectSeadrop(target.contract, provider);
-  let txRequest;
-  let fnLabel;
-  let price;
-
-  if (sd.version) {
-    // Allowlist-first: if this drop has a merkle allowlist AND this wallet is on
-    // it, mint via mintAllowList (allowlist price/window). Otherwise fall back to
-    // the public drop. This avoids blasting mintPublic while an allowlist-only
-    // window is open (which would revert and burn gas).
-    const root = await getAllowlistRoot(sd.seadrop, target.contract, provider);
-    const al = await checkAllowlist(sd.seadrop, target.contract, signer.address, provider, root);
-
-    if (al.eligible) {
-      const built = await buildAllowListMint({
-        seadropAddr: sd.seadrop,
-        nftContract: target.contract,
-        quantity: amount,
-        mintParams: al.mintParams,
-        proof: al.proof,
-        provider,
-      });
-      onEvent({ stage: 'allowlist', eligible: true, wallet: signer.address });
-      if (!built.active) {
-        throw new Error(
-          `seadrop ${sd.version} allowlist: belum aktif (buka ${fmtWIB(built.startTime)}, tutup ${built.endTime ? fmtWIB(built.endTime) : 'tanpa batas'})`,
-        );
-      }
-      txRequest = { to: built.to, from: signer.address, data: built.data, value: built.value };
-      fnLabel = `seadrop ${sd.version} mintAllowList × ${amount}`;
-      price = built.value;
-    } else {
-      // Not on the merkle allowlist. Some drops gate via signed/token-gated
-      // mints (eligibility off-chain, needs OpenSea's signature) — warn so the
-      // user isn't misled into thinking a public fallback covers their spot.
-      if (al.hasAllowlist) {
-        onEvent({ stage: 'allowlist', eligible: false, reason: al.reason, wallet: signer.address });
-      } else {
-        const mech = await getMintMechanisms(sd.seadrop, target.contract, provider);
-        if (mech.signers.length || mech.tokenGated.length) {
-          const kind = mech.signers.length ? 'signed (butuh signature OpenSea)' : 'token-gated';
-          onEvent({ stage: 'allowlist', eligible: false, wallet: signer.address, reason: `${kind} — fallback ke public` });
-        }
-      }
-      const built = await buildSeadropMint({
-        seadropAddr: sd.seadrop,
-        nftContract: target.contract,
-        minter: signer.address,
-        quantity: amount,
-        provider,
-      });
-      if (!built.active) {
-        const st = await tokenStatus(target.contract, provider);
-        throw new Error(
-          `seadrop ${sd.version}: public mint belum aktif (buka ${fmtWIB(built.drop.startTime)}, tutup ${built.drop.endTime ? fmtWIB(built.drop.endTime) : 'tanpa batas'}, maxSupply=${st.maxSupply ?? '?'})`,
-        );
-      }
-      txRequest = { to: built.to, from: signer.address, data: built.data, value: built.value };
-      fnLabel = `seadrop ${sd.version} mintPublic × ${amount}`;
-      price = built.value;
-    }
-  } else {
-    const fn = await detectMintFunction(target.contract, signer, amount);
-    price = await detectPrice(target.contract, provider, amount);
-    const name = fn.sig.split('(')[0];
-    const iface = new ethers.Interface([`function ${fn.sig} payable`]);
-    const data = iface.encodeFunctionData(name, buildArgs(fn, signer.address, amount));
-    txRequest = { to: target.contract, from: signer.address, data, value: price };
-    fnLabel = `${fn.sig} × ${amount}`;
-  }
+  const { txRequest, fnLabel, price } = await buildMintTxRequest(target, signer, provider, amount, onEvent);
 
   onEvent({ stage: 'detected', fn: fnLabel, price: ethers.formatEther(price) });
   assertPriceProtection({ actualPriceWei: price, maxPriceWei: opts.maxPriceWei, context: fnLabel });
 
-  // Simulate before broadcast.
-  try {
-    await provider.call(txRequest);
-  } catch (e) {
-    throw new Error(`simulation revert: ${parseRevert(e)}`);
-  }
+  await simulateTx(provider, txRequest);
 
   const gas = await autoGas(provider, txRequest);
   onEvent({ stage: 'gas', gasLimit: gas.gasLimit.toString() });
 
-  const tx = await signer.sendTransaction({ ...txRequest, ...gas });
-  onEvent({ stage: 'sent', hash: tx.hash, explorer: explorerUrl(target.chain, tx.hash) });
+  // Opt-in (opts.bump): kirim lewat broadcast multi-RPC + bump otomatis
+  // (nonce sama, fee +15% tiap bump, berhenti kalau revert). Default tetap
+  // jalur lama sendTransaction supaya perilaku mintOne tidak berubah.
+  if (opts.bump) {
+    const nonce = await provider.getTransactionCount(signer.address, 'pending');
+    const preparedLike = {
+      rawTx: null,
+      hash: null,
+      to: txRequest.to,
+      data: txRequest.data,
+      value: txRequest.value ?? 0n,
+      gasLimit: gas.gasLimit,
+      maxFeePerGas: gas.maxFeePerGas ?? null,
+      maxPriorityFeePerGas: gas.maxPriorityFeePerGas ?? null,
+      gasPrice: gas.gasPrice ?? null,
+      nonce,
+      chainId: CHAIN_IDS[target.chain],
+      contract: target.contract,
+      chain: target.chain,
+      amount,
+      fn: fnLabel,
+      priceEth: ethers.formatEther(price),
+      wallet: signer.address,
+      preparedAt: Math.floor(Date.now() / 1000),
+      mode: 'live',
+    };
+    const { hash, receipt } = await fireWithBump(preparedLike, signer, onEvent, { provider, cfg: opts.cfg });
+    return waitAndReport({ hash, wait: async () => receipt }, { contract: target.contract, chain: target.chain, amount, fnLabel, priceEth: ethers.formatEther(price) }, onEvent);
+  }
 
-  const receipt = await tx.wait();
-  const result = {
-    contract: target.contract,
-    chain: target.chain,
-    amount,
-    fn: fnLabel,
-    priceEth: ethers.formatEther(price),
-    hash: tx.hash,
-    block: receipt.blockNumber,
-    gasUsed: receipt.gasUsed.toString(),
-    status: receipt.status === 1 ? 'success' : 'reverted',
-    explorer: explorerUrl(target.chain, tx.hash),
-  };
-  onEvent({ stage: 'done', ...result });
-  return result;
+  const tx = await signer.sendTransaction({ ...txRequest, ...gas });
+  return waitAndReport(tx, { contract: target.contract, chain: target.chain, amount, fnLabel, priceEth: ethers.formatEther(price) }, onEvent);
 }
 
 // Minimal ERC20 ABI for allowance/approve when a Scatter list is token-priced.
@@ -254,7 +331,8 @@ async function mintScatter(target, signer, provider, amount, onEvent, opts = {})
     const have = await token.allowance(signer.address, target.contract);
     if (have < need) {
       onEvent({ stage: 'approve', token: erc20.address, amount: erc20.amount });
-      const atx = await token.approve(target.contract, ethers.MaxUint256);
+      // Approve exactly what this mint needs — never MaxUint256.
+      const atx = await token.approve(target.contract, need);
       await atx.wait();
     }
   }

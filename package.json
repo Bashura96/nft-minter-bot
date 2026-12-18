@@ -1,7 +1,7 @@
 {
   "name": "nft-minter-bot",
-  "version": "1.0.0",
-  "description": "Universal NFT minter Telegram bot — auto-detect mint fn/price/gas across EVM chains + Seadrop",
+  "version": "2.4.0",
+  "description": "Universal NFT minter Telegram bot \u2014 auto-detect mint fn/price/gas across EVM chains + Seadrop",
   "type": "module",
   "main": "src/bot.js",
   "bin": {
@@ -9,7 +9,8 @@
   },
   "scripts": {
     "bot": "node src/bot.js",
-    "mint": "node src/mint-cli.js"
+    "mint": "node src/mint-cli.js",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
     "dotenv": "16.4.7",

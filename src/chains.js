@@ -13,8 +13,8 @@ export const RPCS = {
   avalanche: process.env.RPC_AVAX || 'https://avalanche-c-chain-rpc.publicnode.com',
   bera: process.env.RPC_BERA || 'https://rpc.berachain.com',
   peaq: process.env.RPC_PEAQ || 'https://peaq-rpc.publicnode.com',
-  // Robinhood Chain (chainId 4663).
-  robinhood: process.env.RPC_ROBINHOOD || 'https://robinhood-rpc.publicnode.com',
+  // Robinhood Chain (chainId 4663). Official public RPC (verified live).
+  robinhood: process.env.RPC_ROBINHOOD || 'https://rpc.mainnet.chain.robinhood.com',
   // Ink chain (chainId 57073).
   ink: process.env.RPC_INK || 'https://ink.api.pocket.network',
   // Arc — Circle's EVM L2 (chainId 5042), USDC gas.
@@ -70,6 +70,31 @@ const providerCache = new Map();
 // Per-chain request timeout (ms) so a stalled RPC never hangs a mint/poll.
 const RPC_TIMEOUT_MS = Number(process.env.RPC_TIMEOUT_MS) || 15000;
 
+// Bangun satu JsonRpcProvider ke URL tertentu dengan timeout yang sama.
+// Dipakai getProvider (cache) dan broadcast multi-RPC (tanpa cache).
+export function makeRpcProvider(url, chain) {
+  const req = new ethers.FetchRequest(url);
+  req.timeout = RPC_TIMEOUT_MS;
+
+  const chainId = CHAIN_IDS[chain];
+  const network = chainId ? { chainId, name: chain } : undefined;
+  return new ethers.JsonRpcProvider(
+    req,
+    network,
+    network ? { staticNetwork: true } : undefined,
+  );
+}
+
+// Daftar URL RPC untuk broadcast: RPC_URLS (comma-separated) kalau di-set,
+// kalau tidak pakai RPC per-chain yang sudah ada (perilaku lama).
+export function getRpcUrls(chain) {
+  const urls = String(process.env.RPC_URLS || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (urls.length) return urls;
+  const url = RPCS[chain];
+  if (!url) throw new Error(`unknown chain: ${chain}`);
+  return [url];
+}
+
 export function getProvider(chain) {
   if (providerCache.has(chain)) return providerCache.get(chain);
   const url = RPCS[chain];
@@ -77,16 +102,7 @@ export function getProvider(chain) {
 
   // Wrap the URL in a FetchRequest so we can bound how long a single RPC call
   // may hang on an unstable connection.
-  const req = new ethers.FetchRequest(url);
-  req.timeout = RPC_TIMEOUT_MS;
-
-  const chainId = CHAIN_IDS[chain];
-  const network = chainId ? { chainId, name: chain } : undefined;
-  const provider = new ethers.JsonRpcProvider(
-    req,
-    network,
-    network ? { staticNetwork: true } : undefined,
-  );
+  const provider = makeRpcProvider(url, chain);
   providerCache.set(chain, provider);
   return provider;
 }

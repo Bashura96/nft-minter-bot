@@ -59,8 +59,8 @@ export function parseTarget(input) {
   if (m) {
     const contract = m[0];
     const tail = s.slice(m.index + m[0].length);
-    const { chain, amount } = parseTail(tail);
-    return { source: 'direct', contract, chain, amount };
+    const { chain, amount, chainExplicit } = parseTail(tail);
+    return { source: 'direct', contract, chain, amount, chainExplicit };
   }
 
   throw new Error('cannot parse mint target');
@@ -68,6 +68,8 @@ export function parseTarget(input) {
 
 // Classify the whitespace-separated tokens after the address into a chain and
 // an amount, independent of order. "on" is a filler word and ignored.
+// `chainExplicit` is true only when the user actually typed a chain word —
+// callers must NOT treat the "ethereum" fallback as an explicit choice.
 function parseTail(tail) {
   const tokens = tail.split(/\s+/).map((t) => t.trim()).filter(Boolean);
   let chain = null;
@@ -77,7 +79,7 @@ function parseTail(tail) {
     if (amount == null && /^x?\d+$/i.test(tok)) { amount = Number(tok.replace(/^x/i, '')); continue; }
     if (chain == null && !/^\d/.test(tok)) { chain = chainSlug(tok); continue; }
   }
-  return { chain: chain || 'ethereum', amount: amount || 1 };
+  return { chain: chain || 'ethereum', amount: amount || 1, chainExplicit: chain != null };
 }
 
 function stripUrls(s) {

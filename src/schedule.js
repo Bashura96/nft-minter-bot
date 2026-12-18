@@ -6,6 +6,9 @@ import { detectSeadrop, getPublicDrop } from './seadrop.js';
 import { getSessionCookies } from './opensea-auth.js';
 import { getEligibleOpenWindow } from './opensea-drop.js';
 import { resolveTargetPrice, assertPriceProtection } from './price.js';
+import { prepareMany, fireManyBumped } from './prefire.js';
+import { prepareVariantMany } from './presign.js';
+import { loadGasConfig } from './gas.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -26,11 +29,25 @@ async function prewarmOpensea(target, wallets, onEvent) {
   }));
 }
 
+// Strip prefire-CLI style flags / quotes a user may paste into Telegram, e.g.
+//   --at "2026-11-29T04:00"  →  2026-11-29T04:00
+//   --when 'in 5m'           →  in 5m
+export function cleanTimeSpec(spec) {
+  let s = String(spec).trim();
+  s = s.replace(/^(?:--at|--when|--time)(?:=|\s+)/i, '').trim();
+  // Strip surrounding quotes (single/double/backtick), possibly repeated.
+  s = s.replace(/^['"`]+|['"`]+$/g, '').trim();
+  return s;
+}
+
 // Parse a "when" spec into an absolute unix seconds timestamp.
 // Accepts: unix seconds (10 digits), unix ms (13 digits), ISO 8601,
 // relative "in 30s|5m|2h|1d" / "30s" / "5m", or "HH:MM" (next occurrence, WIB).
+// A naive ISO datetime (no Z / offset) is interpreted as WIB (UTC+7) — the
+// bot's users schedule in WIB, and the VM clock is UTC, so a bare
+// Date.parse would silently shift the job 7 hours late.
 export function parseWhen(spec, nowMs = Date.now()) {
-  const s = String(spec).trim().toLowerCase();
+  const s = cleanTimeSpec(spec).toLowerCase();
 
   // relative: optional leading "in "
   let m = s.match(/^(?:in\s+)?(\d+)\s*(s|sec|secs|m|min|mins|h|hr|hrs|d|day|days)$/);
@@ -58,7 +75,16 @@ export function parseWhen(spec, nowMs = Date.now()) {
     return t;
   }
 
-  // ISO / Date-parseable
+  // ISO / Date-parseable. A naive "YYYY-MM-DDTHH:MM[:SS]" or date-only
+  // "YYYY-MM-DD" (no timezone designator) means WIB — pin it to +07:00
+  // instead of letting Date.parse read it as UTC/local time.
+  const naive = s.match(/^(\d{4}-\d{2}-\d{2})(?:[t ](\d{1,2}:\d{2}(?::\d{2})?))?$/);
+  if (naive) {
+    const withTz = naive[2] ? `${naive[1]}T${naive[2]}+07:00` : `${naive[1]}T00:00:00+07:00`;
+    const parsed = Date.parse(withTz);
+    if (!Number.isNaN(parsed)) return Math.floor(parsed / 1000);
+  }
+
   const parsed = Date.parse(spec);
   if (!Number.isNaN(parsed)) return Math.floor(parsed / 1000);
 
@@ -99,6 +125,23 @@ export async function mintAt(target, wallets, whenUnix, onEvent = () => {}, opts
 //                   often so a shifted start time is picked up (StageChanged).
 const HOT_LEAD_MS = 2000;
 const REFRESH_MS = 30_000;
+// v2.4.0 merge: prepare (force-mode pre-sign, parallel) this long before
+// open, then busy-sleep in 5ms steps (adopted from the Grok patch) and fire
+// broadcast-only. NO reprepare near open — repreparing at T-450ms pushed
+// broadcast past open in the Grok version.
+export const PREPARE_LEAD_MS = 45_000;
+export const BUSY_SLEEP_MS = 5;
+
+// Sleep until an absolute ms timestamp; final stretch in BUSY_SLEEP_MS
+// steps so fire lands within ~5ms of open instead of a poll interval late.
+export async function busySleepUntil(targetMs, signal) {
+  for (;;) {
+    if (signal?.aborted) throw new Error('schedule cancelled');
+    const remainingMs = targetMs - Date.now();
+    if (remainingMs <= 0) return;
+    await sleep(remainingMs > HOT_LEAD_MS ? remainingMs - HOT_LEAD_MS : Math.min(remainingMs, BUSY_SLEEP_MS));
+  }
+}
 
 const CLOSED_RE = /not active|belum aktif|notactive|not started|notstarted|notenabled|not enabled|invalidmerkleproof|invalid merkle|simulation revert|execution reverted|mint not|before start|too early/i;
 const FATAL_RE = /insufficient funds|invalid private key|unknown chain|no recognized mint|proteksi harga|price exceeded|melebihi batas proteksi/i;
@@ -110,7 +153,7 @@ const FATAL_RE = /insufficient funds|invalid private key|unknown chain|no recogn
 export async function mintWhenOpen(target, wallets, onEvent = () => {}, opts = {}) {
   const list = Array.isArray(wallets) ? wallets : [wallets];
 
-  const pollMs = opts.pollMs ?? 400;
+  const pollMs = opts.pollMs ?? 150; // small fallback poll (Grok patch)
   const timeoutMs = opts.timeoutMs ?? 10 * 60 * 1000; // 10 min watch window (polling phase only)
   // Injectable for tests; defaults to the real engine. Prod behavior unchanged.
   const attemptMint = opts.mintOne ?? mintOne;
@@ -183,13 +226,21 @@ export async function mintWhenOpen(target, wallets, onEvent = () => {}, opts = {
   //     so a shifted start time is picked up; abort if the drop ended meanwhile.
   //  2. Hot path — once within HOT_LEAD_MS of open, busy-sleep to the exact
   //     second so the tx is submitted on the first live block, not a poll later.
+  // Prefire path: known-unprefirable sources (scatter, OpenSea OS2) skip
+  // straight to fetch-at-open polling; everything else pre-signs.
+  const prefireEnabled = opts.prefire !== false
+    && target.source !== 'scatter'
+    && !(target.source === 'opensea' && target.slug);
+  const prepareLeadMs = opts.prepareLeadMs ?? PREPARE_LEAD_MS;
+  const wakeLeadMs = prefireEnabled ? Math.max(HOT_LEAD_MS, prepareLeadMs) : HOT_LEAD_MS;
+
   if (openAt != null) {
     while (true) {
       if (opts.signal?.aborted) throw new Error('schedule cancelled');
       const remainingMs = openAt * 1000 - Date.now();
-      if (remainingMs <= HOT_LEAD_MS) break;
+      if (remainingMs <= wakeLeadMs) break;
 
-      const chunk = Math.min(remainingMs - HOT_LEAD_MS, REFRESH_MS);
+      const chunk = Math.min(remainingMs - wakeLeadMs, REFRESH_MS);
       onEvent({ stage: 'waiting_open', openAt, wib: fmtWIB(openAt) });
       await sleep(chunk);
 
@@ -248,13 +299,29 @@ export async function mintWhenOpen(target, wallets, onEvent = () => {}, opts = {
     // path and tokens are fresh at open. No-op for non-OpenSea targets.
     await prewarmOpensea(target, list, onEvent);
 
-    // Hot path: sleep precisely to the open second.
-    while (true) {
-      if (opts.signal?.aborted) throw new Error('schedule cancelled');
-      const remainingMs = openAt * 1000 - Date.now();
-      if (remainingMs <= 0) break;
-      await sleep(remainingMs);
+    // v2.4.0: pre-sign in parallel (force mode when stage not open yet,
+    // fee variants when PRESIGN_VARIANTS on), then fire broadcast-only at
+    // open via multi-RPC + bump. Prepare failure BEFORE any broadcast is
+    // the only fallback trigger — once firing starts there is no mintOne
+    // fallback (double-mint risk).
+    if (prefireEnabled && openAt * 1000 > Date.now()) {
+      const prepareFn = opts.prepareMany
+        ?? ((opts.presignVariants ?? loadGasConfig().presignVariants) ? prepareVariantMany : prepareMany);
+      const fireFn = opts.fireManyBumped ?? fireManyBumped;
+      onEvent({ stage: 'preparing', wallets: list.length, leadMs: openAt * 1000 - Date.now() });
+      const prepared = await prepareFn(target, list, onEvent, { maxPriceWei, cfg: opts.cfg });
+      const ready = prepared.filter((p) => p.status !== 'error');
+      if (ready.length > 0) {
+        onEvent({ stage: 'prefire_ready', ready: ready.length, failed: prepared.length - ready.length });
+        await busySleepUntil(openAt * 1000, opts.signal);
+        onEvent({ stage: 'broadcasting', count: ready.length });
+        return fireFn(prepared, list, onEvent, { cfg: opts.cfg });
+      }
+      onEvent({ stage: 'prefire_fallback', reason: prepared[0]?.error || 'prepare gagal semua wallet' });
     }
+
+    // Hot path: busy-sleep precisely to the open second.
+    await busySleepUntil(openAt * 1000, opts.signal);
   } else {
     // No known open time (generic contract): warm now, poll the simulation.
     await prewarmOpensea(target, list, onEvent);

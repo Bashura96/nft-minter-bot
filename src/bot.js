@@ -11,11 +11,18 @@
 //   /wallet                                  — show wallet address + balances
 //   /help
 import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import TelegramBot from 'node-telegram-bot-api';
 import { ethers } from 'ethers';
 import { parseTarget } from './parse.js';
 import { resolveTarget } from './resolve.js';
 import { mintOne, mintMany, detectMintFunction, detectPrice } from './mint.js';
+import { prepareMany, fireMany, fireManyBumped, waitUntil } from './prefire.js';
+import { prepareVariantMany, dryRunSummary } from './presign.js';
+import { waitForBlockTimestamp } from './broadcast.js';
+import { loadGasConfig } from './gas.js';
 import { extractMaxPriceSpec, parsePriceSpec, resolveTargetPrice } from './price.js';
 import { detectSeadrop, getPublicDrop, getAllowlistRoot, getMintMechanisms, tokenStatus } from './seadrop.js';
 import { checkAllowlist } from './allowlist.js';
@@ -23,9 +30,11 @@ import { getEligibleLists, pickBestList } from './scatter.js';
 import { getDropStages, getDropEligibility, getCollectionMeta, getEligibleOpenWindow } from './opensea-drop.js';
 import { getSessionCookies } from './opensea-auth.js';
 import { getProvider, CHAIN_IDS, explorerUrl } from './chains.js';
-import { mintAt, mintWhenOpen, parseWhen, resolveOpenTime } from './schedule.js';
+import { mintAt, mintWhenOpen, parseWhen, cleanTimeSpec, resolveOpenTime } from './schedule.js';
 import { loadWallets, selectWallets, extractWalletSpec } from './wallets.js';
 import { fmtWIB, fmtDuration } from './time.js';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 if (!TOKEN) { console.error('[FAIL] TELEGRAM_BOT_TOKEN not set'); process.exit(1); }
@@ -82,14 +91,192 @@ function guard(handler) {
   };
 }
 
-// In-memory registry of scheduled/running mint jobs (lost on restart).
+// Scheduled/running mint jobs. Persisted to jobs.json next to the bot so a
+// restart (or an overnight phone reboot) does NOT lose a scheduled mint —
+// on startup, jobs still in the future are re-armed (see reloadJobs()).
+// jobs.json holds job metadata only (contract, chain, time, wallet indices);
+// it never contains a private key or bot token.
+const JOBS_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'jobs.json');
 const jobs = new Map();
 let jobSeq = 0;
 
+function persistJobs() {
+  try {
+    const data = [...jobs.values()].map((j) => ({
+      id: j.id,
+      mode: j.mode,
+      whenUnix: j.whenUnix ?? null,
+      contract: j.contract,
+      chain: j.chain,
+      amount: j.amount,
+      wallets: j.wallets,
+      walletIndices: j.walletIndices ?? [0],
+      maxPriceWei: j.maxPriceWei != null ? String(j.maxPriceWei) : null,
+      isUnlimited: !!j.isUnlimited,
+      prefired: !!j.prefired,
+      status: j.status,
+      chatId: j.chatId,
+      createdAt: j.createdAt,
+      target: j.target ?? null,
+    }));
+    fs.writeFileSync(JOBS_FILE, JSON.stringify(data, null, 2));
+  } catch (e) {
+    console.error(`[jobs] persist failed: ${e.message}`);
+  }
+}
+
 function addJob(meta) {
   const id = String(++jobSeq);
-  jobs.set(id, { id, controller: new AbortController(), createdAt: Date.now(), ...meta });
-  return jobs.get(id);
+  const job = { id, controller: new AbortController(), createdAt: Date.now(), ...meta };
+  jobs.set(id, job);
+  persistJobs();
+  return job;
+}
+
+// Shared runner: wires a job to streamMint and keeps its persisted status in
+// sync. `runner` is (onEvent) => mintAt(...) | mintWhenOpen(...).
+// Called by /mintat, /mintopen AND by reloadJobs() on startup.
+function startMintJob(job, target, chosen, { runner, isUnlimited, maxPriceWei }) {
+  job.target = target;
+  job.walletIndices = chosen.map((w) => WALLETS.indexOf(w)).filter((i) => i >= 0);
+  persistJobs();
+  streamMint(job.chatId, target, (onEvent) => {
+    job.status = 'running';
+    persistJobs();
+    return runner(onEvent);
+  }, chosen.length).then((r) => {
+    job.status = r.ok === r.total ? 'done' : (r.ok ? 'partial' : 'reverted');
+    persistJobs();
+  }).catch((e) => {
+    job.status = 'failed';
+    persistJobs();
+    safeSend(job.chatId, `❌ job #${job.id}: ${e.message}`);
+  }).finally(() => {
+    persistJobs();
+    setTimeout(() => { jobs.delete(job.id); persistJobs(); }, 60_000);
+  });
+}
+
+// Prefire runner: the txs were already signed at prepare time, so the runner
+// only WAITS for the scheduled time and then BROADCASTS the prepared rawTxs.
+// The prepared txs live in memory only (job.prepared) — persistJobs() never
+// writes them (it maps metadata fields only), and a restart loses them.
+function startPrefireJob(job, prepared, { isUnlimited, maxPriceWei, fire } = {}) {
+  job.walletIndices = prepared.map((p) => WALLETS.findIndex((w) => w.address.toLowerCase() === p.wallet.toLowerCase())).filter((i) => i >= 0);
+  persistJobs();
+  const doFire = fire ?? ((onEvent) => fireManyBumped(prepared, WALLETS, onEvent));
+  streamMint(job.chatId, job.target, async (onEvent) => {
+    job.status = 'running';
+    persistJobs();
+    onEvent({ stage: 'scheduled', when: job.whenUnix, waitMs: Math.max(0, job.whenUnix * 1000 - Date.now()), wib: fmtWIB(job.whenUnix) });
+    // Trigger berdasarkan timestamp BLOK kalau MINT_START_TIMESTAMP di-set
+    // dan masih di masa depan — jam lokal tidak dipercaya untuk buka sale.
+    // Kalau tidak di-set, pakai waitUntil (jam lokal) seperti sebelumnya.
+    const cfg = loadGasConfig();
+    if (cfg.mintStartTimestamp && cfg.mintStartTimestamp * 1000 > Date.now() && job.target?.chain) {
+      await waitForBlockTimestamp(getProvider(job.target.chain), cfg.mintStartTimestamp, { signal: job.controller.signal });
+    } else {
+      await waitUntil(job.whenUnix, job.controller.signal);
+    }
+    return doFire(onEvent);
+  }, prepared.length).then((r) => {
+    job.status = r.ok === r.total ? 'done' : (r.ok ? 'partial' : 'reverted');
+    persistJobs();
+  }).catch((e) => {
+    // A cancelled job is silent (the user already got the /cancel reply).
+    if (job.controller.signal.aborted) {
+      job.status = 'cancelled';
+      persistJobs();
+      return;
+    }
+    job.status = 'failed';
+    persistJobs();
+    safeSend(job.chatId, `❌ job #${job.id}: ${e.message}`);
+  }).finally(() => {
+    persistJobs();
+    setTimeout(() => { jobs.delete(job.id); persistJobs(); }, 60_000);
+  });
+}
+
+// Route a /mintat prepare outcome (pure, unit-tested):
+//   'prefired' — at least one wallet signed up front: the job fires
+//     broadcast-only; failed wallets are reported, never silently dropped.
+//   'fallback' — every wallet refused with an UNPREFIRABLE reason
+//     (signed-only stage, scatter, OS2): use the fetch-at-open runner.
+//   'refuse'   — no wallet ready and at least one hard failure (e.g.
+//     insufficient balance, unknown chain): schedule NOTHING.
+export function routeMintatPrepare(prepared) {
+  const ready = prepared.filter((p) => p.status !== 'error');
+  const failed = prepared.filter((p) => p.status === 'error');
+  if (ready.length) return { kind: 'prefired', ready, failed };
+  if (failed.length && failed.every((p) => p.unprefirable)) return { kind: 'fallback', ready, failed };
+  return { kind: 'refuse', ready, failed };
+}
+
+// Satu baris ringkasan dry-run untuk satu prepared wallet (fee/gas/nonce
+// per tier). TIDAK PERNAH menampilkan rawTx.
+function formatDryRunLine(p) {
+  const s = dryRunSummary(p);
+  const tierLines = s.tiers.map((t) => `  • ${t.tier}: maxFee ${t.maxFeePerGasGwei ?? t.gasPriceGwei} gwei, priority ${t.maxPriorityFeePerGasGwei ?? '—'} gwei, hash \`${t.hashPrefix}…\``).join('\n');
+  return `👛 \`${s.wallet.slice(0, 6)}…${s.wallet.slice(-4)}\` nonce ${s.nonce} gas ${s.gasLimit} (${s.mode})\n${tierLines}`;
+}
+
+// Reload persisted jobs after a restart and re-arm the ones still in the
+// future. Past /mintat jobs are marked failed (their time already passed);
+// /mintopen jobs (no fixed time) are always re-armed.
+function reloadJobs() {
+  let saved = [];
+  try {
+    if (fs.existsSync(JOBS_FILE)) saved = JSON.parse(fs.readFileSync(JOBS_FILE, 'utf8'));
+  } catch (e) {
+    console.error(`[jobs] reload failed (starting fresh): ${e.message}`);
+    return;
+  }
+  if (!Array.isArray(saved) || !saved.length) return;
+  jobSeq = Math.max(0, ...saved.map((j) => Number(j.id) || 0));
+  let rearmed = 0;
+  for (const s of saved) {
+    if (!['scheduled', 'watching', 'running'].includes(s.status)) continue;
+    if (s.mode === 'prefire' || s.prefired) {
+      // A prefire job's signed tx lives in memory only — a restart loses it.
+      // It can never be re-armed without re-signing; mark failed and tell
+      // the user to re-send. Do NOT pretend it survived. Same rule covers
+      // a /mintat job that was prefire-prepared (s.prefired).
+      const cmd = s.mode === 'prefire' ? '/prefire' : '/mintat';
+      const label = s.mode === 'prefire' ? 'prefire' : 'mintat pre-sign';
+      console.log(`[jobs] #${s.id} (${label} ${s.contract}) lost on restart — marking failed`);
+      s.status = 'failed';
+      jobs.set(s.id, { ...s, controller: new AbortController() });
+      safeSend(s.chatId, `❌ job #${s.id} (${label} \`${(s.contract || '').slice(0, 10)}…\`): bot restart — kirim ulang ${cmd}`);
+      continue;
+    }
+    if (s.mode === 'at' && s.whenUnix && s.whenUnix * 1000 <= Date.now()) {
+      console.log(`[jobs] #${s.id} (${s.contract}) time passed while offline — marking failed`);
+      s.status = 'failed';
+      jobs.set(s.id, { ...s, controller: new AbortController() });
+      continue;
+    }
+    const target = s.target || { source: 'direct', contract: s.contract, chain: s.chain, amount: s.amount || 1 };
+    const indices = Array.isArray(s.walletIndices) && s.walletIndices.length ? s.walletIndices : [0];
+    const chosen = indices.map((i) => WALLETS[i]).filter(Boolean);
+    if (!chosen.length) continue;
+    const job = {
+      ...s,
+      controller: new AbortController(),
+      status: s.mode === 'at' ? 'scheduled' : 'watching',
+      maxPriceWei: s.maxPriceWei != null ? BigInt(s.maxPriceWei) : null,
+    };
+    jobs.set(job.id, job);
+    const maxPriceWei = job.isUnlimited ? null : job.maxPriceWei;
+    const runner = (onEvent) => (job.mode === 'at'
+      ? mintAt(target, chosen, job.whenUnix, onEvent, { signal: job.controller.signal, maxPriceWei })
+      : mintWhenOpen(target, chosen, onEvent, { signal: job.controller.signal, maxPriceWei }));
+    startMintJob(job, target, chosen, { runner, isUnlimited: job.isUnlimited, maxPriceWei });
+    rearmed += 1;
+    console.log(`[jobs] re-armed #${job.id} (${job.mode}) ${target.contract} on ${target.chain} at ${job.whenUnix ? fmtWIB(job.whenUnix) : 'open'}`);
+  }
+  persistJobs();
+  if (rearmed) console.log(`[jobs] re-armed ${rearmed} job(s) from previous run`);
 }
 
 function fmtJob(j) {
@@ -97,7 +284,8 @@ function fmtJob(j) {
   const w = j.wallets > 1 ? ` · ${j.wallets}w` : '';
   const p = j.maxPriceWei != null ? ` · 🛡 max ${ethers.formatEther(j.maxPriceWei)} ETH` : '';
   const dot = j.status === 'running' ? '🟢' : j.status === 'watching' ? '👀' : j.status === 'done' ? '✅' : j.status === 'failed' ? '❌' : '⚪';
-  return `${dot} *#${j.id}* ${j.mode} — \`${j.contract.slice(0, 8)}…\` × ${j.amount}${w}${p}\n     ${j.chain} · ${when} · _${j.status}_`;
+  const pre = j.prefired ? ' ⚡pre-sign' : '';
+  return `${dot} *#${j.id}* ${j.mode}${pre} — \`${j.contract.slice(0, 8)}…\` × ${j.amount}${w}${p}\n     ${j.chain} · ${when} · _${j.status}_`;
 }
 
 bot.onText(/^\/start$|^\/help$/, guard(async (msg) => {
@@ -107,8 +295,9 @@ bot.onText(/^\/start$|^\/help$/, guard(async (msg) => {
     '',
     '⚡ *Mint*',
     '`/mint` (`/m`) `<url|contract> [chain] [amount] [max:price]` — mint sekarang',
-    '`/mintat` (`/ma`) `<time> | <target> … [max:price]` — mint terjadwal',
+    '`/mintat` (`/ma`) `<time> | <target> … [max:price]` — mint terjadwal (auto pre-sign kalau bisa, fallback signed saat buka)',
     '`/mintopen` (`/mo`) `<target> … [max:price]` — mint saat buka',
+    '`/prefire` (`/pf`) `<time> | <target> … [max:price]` — pre-sign sekarang, kirim pas waktunya (chain auto-detect, jangan ketik chain)',
     '',
     '🛡 *Proteksi Harga* (cegah bait-and-switch / kenaikan harga)',
     '   `max:0.01` · `max:free` · `max:0.05total` · `max:any` (unlimited)',
@@ -328,8 +517,11 @@ async function runCheck(msg, rawInput) {
       : (active ? '🟢 *SEDANG BUKA*' : '🔴 sudah tutup');
     const window = drop.endTime ? fmtDuration(drop.endTime - drop.startTime) : '∞';
 
-    // Gated mechanisms the bot cannot resolve on-chain.
-    const hasSigned = mech.signers.length > 0;
+    // Gated mechanisms the bot cannot resolve on-chain. "Signed" means a
+    // signed STAGE is configured (getSignedDrop) — a registered signer alone
+    // is not a stage (SeaDrop v2 keeps the registry for public-only drops,
+    // Job #3), so signers.length must never classify a drop as signed.
+    const hasSigned = mech.signedStage != null;
     const hasGated = mech.tokenGated.length > 0;
     const gates = [];
     if (root) gates.push('🔐 merkle allowlist');
@@ -426,11 +618,20 @@ bot.onText(BARE_TARGET_RE, guard(async (msg) => {
 // Shared streaming-mint runner: streams progress into one editable message,
 // then posts a final receipt. `runner(onEvent)` performs the actual mint.
 async function streamMint(chatId, target, runner, walletCount = 1) {
-  const status = await bot.sendMessage(chatId, `⏳ \`${target.contract}\` on ${target.chain}${walletCount > 1 ? ` — ${walletCount} wallet` : ''}…`, { parse_mode: 'Markdown' });
+  // The opening status message must never kill the mint: on a flaky phone
+  // connection this send can throw (ECONNRESET/ESOCKETTIMEDOUT) — fall back
+  // to a null status and skip edits, but ALWAYS run the mint itself.
+  let status = null;
+  try {
+    status = await bot.sendMessage(chatId, `⏳ \`${target.contract}\` on ${target.chain}${walletCount > 1 ? ` — ${walletCount} wallet` : ''}…`, { parse_mode: 'Markdown' });
+  } catch (e) {
+    console.error(`[send] streamMint status message failed (mint continues): ${e.message}`);
+  }
   const log = [];
   const push = async (line) => {
     log.push(line);
     if (log.length > 14) log.shift();
+    if (!status) return;
     await bot.editMessageText(log.join('\n'), {
       chat_id: chatId, message_id: status.message_id, parse_mode: 'Markdown',
     }).catch(() => {});
@@ -494,11 +695,19 @@ bot.onText(/^\/(?:mint|m)\s+([\s\S]+)/, guard(async (msg, match) => {
 
 // /mintat <time> | <url|contract> [chain] [amount] [wallets:all|N|1,2] [max:price]
 // The "|" separates the time spec from the target (times may contain spaces).
+//
+// v2.2: /mintat tries the /prefire path FIRST — it signs everything at
+// schedule time, so fire time is broadcast-only (the 1 Dec HoodGremlin
+// public race was lost because /mintat did all its work at fire time).
+// Only when the target provably cannot be pre-signed (signed-only stage,
+// scatter, OS2) does it fall back to the fetch-at-open runner, and any
+// other prepare failure (e.g. insufficient balance) refuses outright —
+// no job is ever saved that cannot run.
 bot.onText(/^\/(?:mintat|ma)\s+([\s\S]+)/, guard(async (msg, match) => {
   const raw = match[1];
   const bar = raw.indexOf('|');
   if (bar === -1) throw new Error('usage: /mintat <time> | <url|contract> [chain] [amount] [wallets:all|N] [max:price]');
-  const whenSpec = raw.slice(0, bar).trim();
+  const whenSpec = cleanTimeSpec(raw.slice(0, bar).trim());
   const { chosen, priceSpec, rest: targetSpec } = pickWalletsAndPrice(raw.slice(bar + 1).trim());
   const whenUnix = parseWhen(whenSpec);
   if (whenUnix * 1000 <= Date.now()) throw new Error('waktu itu sudah lewat');
@@ -519,16 +728,49 @@ bot.onText(/^\/(?:mintat|ma)\s+([\s\S]+)/, guard(async (msg, match) => {
     } catch { /* ignore */ }
   }
 
+  // Prepare NOW (sign up front) — no job exists yet, so a failed prepare
+  // reports the exact reason and schedules nothing. rawTx stays in memory
+  // only; the console logs the hash prefix.
+  console.log(`[mintat] preparing ${target.contract} on ${target.chain} for ${chosen.length} wallet(s) @ ${fmtWIB(whenUnix)}`);
+  const gasCfg = loadGasConfig();
+  const prepareFn = gasCfg.presignVariants ? prepareVariantMany : prepareMany;
+  const prepared = await prepareFn(target, chosen, (ev) => {
+    if (ev.stage === 'prepared') console.log(`[mintat] READY ${ev.wallet} hash ${ev.hash.slice(0, 10)}… nonce ${ev.nonce} gas ${ev.gasLimit} (${ev.mode})`);
+    else if (ev.stage === 'wallet_error') console.log(`[mintat] prepare failed ${ev.wallet}: ${ev.error}`);
+  }, { maxPriceWei: isUnlimited ? null : maxPriceWei, cfg: gasCfg });
+  if (gasCfg.dryRun) {
+    // DRY RUN: kirim ringkasan fee/gas, JANGAN buat job, JANGAN broadcast.
+    const dryReady = prepared.filter((p) => p.status !== 'error');
+    if (!dryReady.length) throw new Error(prepared[0]?.error || 'prepare gagal');
+    await safeSend(msg.chat.id, [
+      '🧪 *DRY RUN — sign saja, TANPA broadcast*',
+      '━━━━━━━━━━━━━━━━━━━━',
+      `📄 \`${target.contract}\``,
+      `🔗 ${target.chain}  ·  🎯 × ${target.amount || 1}`,
+      ...dryReady.map((p) => formatDryRunLine(p)),
+      'Tidak ada job yang dibuat dan tidak ada tx yang dikirim.',
+    ].join('\n'), { parse_mode: 'Markdown' });
+    return;
+  }
+  const route = routeMintatPrepare(prepared);
+  if (route.kind === 'refuse') {
+    throw new Error(route.failed[0]?.error || 'prepare gagal');
+  }
+  const prefired = route.kind === 'prefired';
+
   const job = addJob({
     mode: 'at',
     whenUnix,
     contract: target.contract,
     chain: target.chain,
     amount: target.amount || 1,
-    wallets: chosen.length,
+    wallets: prefired ? route.ready.length : chosen.length,
     maxPriceWei: maxPriceWei ?? null,
+    isUnlimited,
+    prefired,
     status: 'scheduled',
     chatId: msg.chat.id,
+    target,
   });
 
   let protectText = '';
@@ -539,25 +781,167 @@ bot.onText(/^\/(?:mintat|ma)\s+([\s\S]+)/, guard(async (msg, match) => {
     protectText = `🛡 Proteksi harga: max *${label}*${isAutoProtect ? ' _(auto-lock harga awal)_' : ''}`;
   }
 
-  await bot.sendMessage(msg.chat.id, [
+  // Confirmation send must NEVER throw (safeSend) and must NEVER gate the
+  // mint: even if this send fails on a flaky connection, the job is persisted
+  // and streamMint starts regardless — otherwise the job would sit
+  // 'scheduled' forever and never fire.
+  if (prefired) {
+    // Memory only — persistJobs() maps metadata fields and never writes this.
+    job.prepared = route.ready;
+    const force = route.ready.some((p) => p.mode === 'force');
+    const readyLines = route.ready.map((p) => {
+      const modeLabel = p.mode === 'force' ? 'force — tanpa simulasi' : 'simulasi lolos';
+      return `✅ \`${p.wallet.slice(0, 6)}…${p.wallet.slice(-4)}\` READY hash \`${(p.hash || p.tiers?.[0]?.hash || '').slice(0, 10)}…\` nonce ${p.nonce} gas ${p.gasLimit} (${modeLabel})`;
+    });
+    const failedLines = route.failed.map((p) => `❌ \`${p.wallet.slice(0, 6)}…${p.wallet.slice(-4)}\` ${p.error}`);
+    await safeSend(msg.chat.id, [
+      `🔥 *Job #${job.id} — MINTAT (pre-sign, broadcast-only)*`,
+      '━━━━━━━━━━━━━━━━━━━━',
+      `📄 \`${target.contract}\``,
+      `🔗 ${target.chain}  ·  🎯 × ${job.amount}  ·  👛 ${route.ready.length} wallet`,
+      ...(protectText ? [protectText] : []),
+      `⏰ ${fmtWIB(whenUnix)}`,
+      ...readyLines,
+      ...failedLines,
+      '⚡ tx sudah di-sign sekarang — saat waktunya tiba hanya broadcast (tanpa deteksi/simulasi lagi).',
+      ...(force ? [
+        '⚠️ *force-prepare:* tx belum terverifikasi (bisa revert saat fire, gas hangus). Fee dikunci saat prepare — prepare dekat jam buka. Jangan kirim tx lain dari wallet ini sebelum fire (nonce terkunci).',
+      ] : []),
+    ].join('\n'), { parse_mode: 'Markdown' });
+
+    startPrefireJob(job, route.ready, { isUnlimited, maxPriceWei });
+    return;
+  }
+
+  // Fallback: the target cannot be pre-signed (signed-only stage, scatter,
+  // OS2) — the signature is fetched at open, ~1–2s path, unchanged.
+  await safeSend(msg.chat.id, [
     `🗓 *Job #${job.id} dijadwalkan*`,
     '━━━━━━━━━━━━━━━━━━━━',
     `📄 \`${target.contract}\``,
     `🔗 ${target.chain}  ·  🎯 × ${job.amount}  ·  👛 ${chosen.length} wallet`,
     ...(protectText ? [protectText] : []),
     `⏰ ${fmtWIB(whenUnix)}`,
+    '🔏 stage ini tidak bisa di-pre-sign (signed/scatter/OS2) — signature diambil saat buka (~1–2 dtk).',
   ].join('\n'), { parse_mode: 'Markdown' });
 
-  // Fire-and-forget; streams into its own message when it triggers.
-  streamMint(msg.chat.id, target, (onEvent) => {
-    job.status = 'running';
-    return mintAt(target, chosen, whenUnix, onEvent, {
+  startMintJob(job, target, chosen, {
+    isUnlimited,
+    maxPriceWei,
+    runner: (onEvent) => mintAt(target, chosen, whenUnix, onEvent, {
       signal: job.controller.signal,
       maxPriceWei: isUnlimited ? null : maxPriceWei,
-    });
-  }, chosen.length).then((r) => { job.status = r.ok === r.total ? 'done' : (r.ok ? 'partial' : 'reverted'); })
-    .catch((e) => { job.status = 'failed'; safeSend(msg.chat.id, `❌ job #${job.id}: ${e.message}`); })
-    .finally(() => { setTimeout(() => jobs.delete(job.id), 60_000); });
+    }),
+  });
+}));
+
+// /prefire <time> | <url|contract> [amount] [wallets:all|N] [max:price]
+// Pre-signs the mint NOW and broadcasts at the scheduled time. The chain is
+// NEVER typed by the user: slugs resolve it from the OpenSea API and bare
+// contracts go through detectChainForContract; an explicit chain word is
+// only a last-resort fallback when auto-detection fails (see the check
+// below — a missing/unknown chain is a hard refusal, never a default).
+bot.onText(/^\/(?:prefire|pf)\s+([\s\S]+)/, guard(async (msg, match) => {
+  const raw = match[1];
+  const bar = raw.indexOf('|');
+  if (bar === -1) throw new Error('usage: /prefire <time> | <url|contract> [amount] [wallets:all|N] [max:price]');
+  const whenSpec = cleanTimeSpec(raw.slice(0, bar).trim());
+  const { chosen, priceSpec, rest: targetSpec } = pickWalletsAndPrice(raw.slice(bar + 1).trim());
+  const whenUnix = parseWhen(whenSpec);
+  if (whenUnix * 1000 <= Date.now()) throw new Error('waktu itu sudah lewat');
+
+  const target = await resolveTarget(parseTarget(targetSpec));
+  // Chain MUST be resolved by now — resolveTarget auto-detects it for bare
+  // contracts and resolves it from the API for slugs. Never proceed with an
+  // unresolved chain, and never silently default to ethereum.
+  if (!target.chain || !CHAIN_IDS[target.chain]) {
+    throw new Error(`chain tidak terdeteksi untuk \`${target.contract.slice(0, 10)}…\` — tambahkan chain secara eksplisit, mis. \`robinhood\``);
+  }
+
+  const parsedPrice = priceSpec ? parsePriceSpec(priceSpec, target.amount) : null;
+  let maxPriceWei = parsedPrice?.maxPriceWei;
+  const isUnlimited = parsedPrice?.isUnlimited;
+  let isAutoProtect = false;
+  if (maxPriceWei === undefined && !isUnlimited) {
+    try {
+      const pInfo = await resolveTargetPrice(target, chosen[0]);
+      if (pInfo && pInfo.priceWei != null) { maxPriceWei = pInfo.priceWei; isAutoProtect = true; }
+    } catch { /* ignore */ }
+  }
+
+  // Prepare NOW (sign up front). This can take a while (chain auto-detect
+  // probes RPCs + simulation) — no job is created until at least one wallet
+  // is READY, so a failed prepare reports the exact reason and nothing is
+  // scheduled. rawTx stays in memory only; the console logs the hash prefix.
+  console.log(`[prefire] preparing ${target.contract} on ${target.chain} for ${chosen.length} wallet(s) @ ${fmtWIB(whenUnix)}`);
+  const gasCfg = loadGasConfig();
+  const prepareFn = gasCfg.presignVariants ? prepareVariantMany : prepareMany;
+  const prepared = await prepareFn(target, chosen, (ev) => {
+    if (ev.stage === 'prepared') console.log(`[prefire] READY ${ev.wallet} hash ${ev.hash.slice(0, 10)}… nonce ${ev.nonce} gas ${ev.gasLimit} (${ev.mode})`);
+    else if (ev.stage === 'wallet_error') console.log(`[prefire] prepare failed ${ev.wallet}: ${ev.error}`);
+  }, { maxPriceWei: isUnlimited ? null : maxPriceWei, cfg: gasCfg });
+  const ready = prepared.filter((p) => p.status !== 'error');
+  const failed = prepared.filter((p) => p.status === 'error');
+  if (!ready.length) throw new Error(failed[0]?.error || 'prepare gagal');
+  if (gasCfg.dryRun) {
+    // DRY RUN: kirim ringkasan fee/gas, JANGAN buat job, JANGAN broadcast.
+    await safeSend(msg.chat.id, [
+      '🧪 *DRY RUN — sign saja, TANPA broadcast*',
+      '━━━━━━━━━━━━━━━━━━━━',
+      `📄 \`${target.contract}\``,
+      `🔗 ${target.chain}  ·  🎯 × ${target.amount || 1}`,
+      ...ready.map((p) => formatDryRunLine(p)),
+      'Tidak ada job yang dibuat dan tidak ada tx yang dikirim.',
+    ].join('\n'), { parse_mode: 'Markdown' });
+    return;
+  }
+
+  const job = addJob({
+    mode: 'prefire',
+    whenUnix,
+    contract: target.contract,
+    chain: target.chain,
+    amount: target.amount || 1,
+    wallets: ready.length,
+    maxPriceWei: maxPriceWei ?? null,
+    isUnlimited,
+    status: 'scheduled',
+    chatId: msg.chat.id,
+    target,
+  });
+  // Memory only — persistJobs() maps metadata fields and never writes this.
+  job.prepared = ready;
+
+  let protectText = '';
+  if (isUnlimited) {
+    protectText = '🛡 Proteksi harga: *nonaktif (unlimited)*';
+  } else if (maxPriceWei != null) {
+    const label = maxPriceWei === 0n ? 'FREE (0 ETH)' : `${ethers.formatEther(maxPriceWei)} ETH`;
+    protectText = `🛡 Proteksi harga: max *${label}*${isAutoProtect ? ' _(auto-lock harga awal)_' : ''}`;
+  }
+
+  const force = ready.some((p) => p.mode === 'force');
+  const readyLines = ready.map((p) => {
+    const modeLabel = p.mode === 'force' ? 'force — tanpa simulasi' : 'simulasi lolos';
+    return `✅ \`${p.wallet.slice(0, 6)}…${p.wallet.slice(-4)}\` READY hash \`${(p.hash || p.tiers?.[0]?.hash || '').slice(0, 10)}…\` nonce ${p.nonce} gas ${p.gasLimit} (${modeLabel})`;
+  });
+  const failedLines = failed.map((p) => `❌ \`${p.wallet.slice(0, 6)}…${p.wallet.slice(-4)}\` ${p.error}`);
+
+  await safeSend(msg.chat.id, [
+    `🔥 *Job #${job.id} — PREFIRE dijadwalkan*`,
+    '━━━━━━━━━━━━━━━━━━━━',
+    `📄 \`${target.contract}\``,
+    `🔗 ${target.chain}  ·  🎯 × ${job.amount}  ·  👛 ${ready.length} wallet`,
+    ...(protectText ? [protectText] : []),
+    `⏰ ${fmtWIB(whenUnix)}`,
+    ...readyLines,
+    ...failedLines,
+    ...(force ? [
+      '⚠️ *force-prepare:* tx belum terverifikasi (bisa revert saat fire, gas hangus). Fee dikunci saat prepare — prepare dekat jam buka. Jangan kirim tx lain dari wallet ini sebelum fire (nonce terkunci).',
+    ] : []),
+  ].join('\n'), { parse_mode: 'Markdown' });
+
+  startPrefireJob(job, ready, { isUnlimited, maxPriceWei });
 }));
 
 // /mintopen <url|contract> [chain] [amount] [wallets:all|N] [max:price] — mint on open.
@@ -613,8 +997,10 @@ bot.onText(/^\/(?:mintopen|mo)\s+([\s\S]+)/, guard(async (msg, match) => {
     amount: target.amount || 1,
     wallets: chosen.length,
     maxPriceWei: maxPriceWei ?? null,
+    isUnlimited,
     status: 'watching',
     chatId: msg.chat.id,
+    target,
   });
 
   const when = openAt ? fmtWIB(openAt) : '_belum diketahui — poll simulasi on-chain_';
@@ -628,7 +1014,9 @@ bot.onText(/^\/(?:mintopen|mo)\s+([\s\S]+)/, guard(async (msg, match) => {
     protectText = '🛡 Proteksi harga: _belum terdeteksi (gunakan max:<harga> untuk menetapkan batas)_';
   }
 
-  await bot.sendMessage(msg.chat.id, [
+  // Same rule as /mintat: confirmation send must never throw and never gate
+  // the mint — the job is persisted and streamMint starts regardless.
+  await safeSend(msg.chat.id, [
     `👀 *Job #${job.id} — pantau buka*`,
     '━━━━━━━━━━━━━━━━━━━━',
     `📄 \`${target.contract}\``,
@@ -638,15 +1026,14 @@ bot.onText(/^\/(?:mintopen|mo)\s+([\s\S]+)/, guard(async (msg, match) => {
     `⏰ ${when}`,
   ].join('\n'), { parse_mode: 'Markdown' });
 
-  streamMint(msg.chat.id, target, (onEvent) => {
-    job.status = 'running';
-    return mintWhenOpen(target, chosen, onEvent, {
+  startMintJob(job, target, chosen, {
+    isUnlimited,
+    maxPriceWei,
+    runner: (onEvent) => mintWhenOpen(target, chosen, onEvent, {
       signal: job.controller.signal,
       maxPriceWei: isUnlimited ? null : maxPriceWei,
-    });
-  }, chosen.length).then((r) => { job.status = r.ok === r.total ? 'done' : (r.ok ? 'partial' : 'reverted'); })
-    .catch((e) => { job.status = 'failed'; safeSend(msg.chat.id, `❌ job #${job.id}: ${e.message}`); })
-    .finally(() => { setTimeout(() => jobs.delete(job.id), 60_000); });
+    }),
+  });
 }));
 
 bot.onText(/^\/jobs$/, guard(async (msg) => {
@@ -661,12 +1048,16 @@ bot.onText(/^\/cancel\s+(\S+)/, guard(async (msg, match) => {
   job.controller.abort();
   job.status = 'cancelled';
   jobs.delete(job.id);
+  persistJobs();
   await bot.sendMessage(msg.chat.id, `🛑 cancelled job #${job.id}`);
 }));
 
 // Polling error handler with auto-recovery. Network blips (ETIMEDOUT, ENOTFOUND,
 // EFATAL, socket hang up) can silently stop the poll loop; detect them and
 // restart polling with backoff so an unstable connection self-heals.
+// Retries until startPolling succeeds (3s → 10s → 30s → every 60s) — a single
+// failed restart used to leave the bot deaf with only a log line.
+const POLL_BACKOFFS_MS = [3000, 10000, 30000, 60000];
 let pollRestarting = false;
 bot.on('polling_error', async (e) => {
   const msg = e?.message || String(e);
@@ -676,9 +1067,20 @@ bot.on('polling_error', async (e) => {
   pollRestarting = true;
   try {
     await bot.stopPolling().catch(() => {});
-    await new Promise((r) => setTimeout(r, 3000));
-    await bot.startPolling().catch((err) => console.error('[poll] restart failed:', err?.message));
-    console.error('[poll] polling restarted after transient error');
+    let attempt = 0;
+    for (;;) {
+      const delay = POLL_BACKOFFS_MS[Math.min(attempt, POLL_BACKOFFS_MS.length - 1)];
+      console.error(`[poll] restart attempt ${attempt + 1} in ${delay}ms…`);
+      await sleep(delay);
+      try {
+        await bot.startPolling();
+        console.error('[poll] polling restarted after transient error');
+        return;
+      } catch (err) {
+        console.error('[poll] restart attempt failed:', err?.message);
+        attempt += 1;
+      }
+    }
   } finally {
     pollRestarting = false;
   }
@@ -691,3 +1093,9 @@ process.on('uncaughtException', (e) => console.error('[uncaught]', e?.message ||
 
 console.log(`[BOT] up as ${wallet.address}`);
 console.log(`[BOT] allowed users: ${ALLOWED.length ? ALLOWED.join(', ') : '(none — set ALLOWED_USER_IDS)'}`);
+
+// Re-arm any scheduled jobs that survived a restart (persisted in jobs.json).
+reloadJobs();
+
+// Exported for tests (e.g. simulating a failed confirmation send).
+export { bot, jobs, addJob, startPrefireJob, startMintJob, reloadJobs, persistJobs };

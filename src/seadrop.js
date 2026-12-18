@@ -6,6 +6,7 @@ export const SEADROP_V2 = '0x00005EA00Ac477B1030CE78506496e8C2dE24bf5';
 
 const SEADROP_ABI = [
   'function getPublicDrop(address) view returns (tuple(uint80 mintPrice, uint48 startTime, uint48 endTime, uint16 maxTotalMintableByWallet, uint16 feeBps, bool restrictFeeRecipients))',
+  'function getSignedDrop(address) view returns (tuple(uint80 mintPrice, uint48 startTime, uint48 endTime, uint16 maxTotalMintableByWallet, uint16 feeBps, bool restrictFeeRecipients))',
   'function getAllowListMerkleRoot(address) view returns (bytes32)',
   'function getAllowedFeeRecipients(address) view returns (address[])',
   'function getCreatorPayoutAddress(address) view returns (address)',
@@ -73,6 +74,34 @@ export async function getPublicDrop(seadropAddr, nftContract, provider) {
   };
 }
 
+// Read the signed-drop config from a Seadrop contract. Returns null when no
+// signed stage is configured: the call reverts (SeaDrop v2 has no such view
+// at all — its signed minting is defined off-chain by OpenSea) or the tuple
+// is all-zero. A non-empty signer registry alone does NOT prove a signed
+// stage exists: OpenSea registers the collection signer regardless of which
+// stages are live (Job #3: signers present, no signed stage, only a public
+// drop) — so callers must use this, not getSigners, to classify a drop as
+// signed.
+export async function getSignedDrop(seadropAddr, nftContract, provider) {
+  const c = new ethers.Contract(seadropAddr, SEADROP_ABI, provider);
+  let d;
+  try {
+    d = await c.getSignedDrop(nftContract);
+  } catch {
+    return null;
+  }
+  const configured = d.mintPrice > 0n || Number(d.startTime) > 0 || Number(d.endTime) > 0;
+  if (!configured) return null;
+  return {
+    mintPrice: d.mintPrice,
+    startTime: Number(d.startTime),
+    endTime: Number(d.endTime),
+    maxPerWallet: Number(d.maxTotalMintableByWallet),
+    feeBps: Number(d.feeBps),
+    restrictFeeRecipients: d.restrictFeeRecipients,
+  };
+}
+
 export async function getAllowlistRoot(seadropAddr, nftContract, provider) {
   const c = new ethers.Contract(seadropAddr, SEADROP_ABI, provider);
   try {
@@ -84,19 +113,24 @@ export async function getAllowlistRoot(seadropAddr, nftContract, provider) {
 }
 
 // Detect the additional gated mint mechanisms a drop uses beyond the merkle
-// allowlist. Signed mints (getSigners non-empty) and token-gated drops
-// (getTokenGatedAllowedTokens non-empty) require an OFF-CHAIN signature or a
-// held token — eligibility is NOT expressible as a merkle proof, so the bot
-// cannot resolve it on-chain. Returns { signers:[], tokenGated:[] }.
+// allowlist. `signedStage` is non-null only when a signed drop STAGE is
+// actually configured on-chain (getSignedDrop); the `signers` registry alone
+// does NOT prove one exists — SeaDrop v2 stores no signed-stage config, and
+// OpenSea registers the collection signer regardless of which stages are
+// live (Job #3). `tokenGated` lists the tokens a token-gated stage requires.
+// Returns { signers:[], tokenGated:[], signedStage:object|null }.
 export async function getMintMechanisms(seadropAddr, nftContract, provider) {
   const c = new ethers.Contract(seadropAddr, SEADROP_ABI, provider);
   let signers = [];
   let tokenGated = [];
+  let signedStage = null;
   try { signers = await c.getSigners(nftContract); } catch { /* not supported */ }
   try { tokenGated = await c.getTokenGatedAllowedTokens(nftContract); } catch { /* not supported */ }
+  try { signedStage = await getSignedDrop(seadropAddr, nftContract, provider); } catch { /* not supported */ }
   return {
     signers: Array.from(signers || []),
     tokenGated: Array.from(tokenGated || []),
+    signedStage,
   };
 }
 

@@ -17,6 +17,123 @@ Auto-detects the mint path across OpenSea Seadrop, OpenSea Drops (OS2), Scatter.
 
 ---
 
+## v2.4.0 — schedule prefire merge (17 Dec 2026)
+
+`mintWhenOpen` pre-signs in parallel at T-45s (force mode + fee variants),
+busy-sleeps 5ms to open, fires broadcast-only (multi-RPC + bump), no
+reprepare. Scatter approve is exact-need. See CHANGELOG.md.
+
+## 🛠 v2.2.0 — `/mintat` auto-prefire routing (1 Dec 2026)
+
+1 Dec 04:00 WIB, HoodGremlin public (free) sold out 999/999 while a
+`/mintat` job was still doing detect → simulate → gas → sign at fire time.
+`/mintat` now takes the fastest path automatically, same command:
+
+- **Pre-signable target** (public / merkle / generic): `/mintat` signs at
+  schedule time via `prepareMany` (same call `/prefire` uses) and fires
+  broadcast-only — confirmation says so, with mode normal/force per wallet.
+- **Signed-only stage / scatter / OS2**: falls back to the fetch-at-open
+  runner unchanged; the confirmation says the signature is fetched at open
+  (~1–2s path).
+- **Any other prepare failure** (e.g. insufficient balance): the exact error
+  is reported and NOTHING is scheduled.
+- **Partial prepare**: ready wallets are scheduled broadcast-only, failed
+  wallets are reported by wallet with reasons — never silently dropped.
+- **Restart**: a prefire-prepared `/mintat` job is marked FAILED with
+  "kirim ulang /mintat" (its signed tx lived in memory only); plain
+  fallback `/mintat` jobs re-arm as before.
+
+## 🛠 Pre-sign multi-varian + manajemen gas + bump otomatis
+
+Fitur gas dan broadcast terpusat di tiga modul baru — perilaku lama tetap
+jalan kalau fitur baru tidak diaktifkan, kecuali rumus fee yang kini satu
+sumber (`src/gas.js`) untuk semua jalur:
+
+- **`src/gas.js` — satu-satunya sumber rumus fee.** `gasLimit` =
+  `estimateGas × GAS_LIMIT_BUFFER` (default 1.25); kalau estimate revert
+  (sale belum buka) pakai `GAS_LIMIT_FALLBACK` (default 500000).
+  `maxPriorityFeePerGas` = persentil 90 `eth_feeHistory` beberapa blok
+  terakhir (fallback `eth_maxPriorityFeePerGas` / feeData) ×
+  `PRIORITY_MULTIPLIER` (default 3), atau nilai tetap
+  `FIXED_PRIORITY_FEE_GWEI`. `maxFeePerGas` = baseFee ×
+  `BASEFEE_MULTIPLIER` (default 2.5) + priority. `MAX_FEE_CAP_GWEI`
+  (default 500, 0 = tanpa cap): kalau hasil kalkulasi melebihi cap, JANGAN
+  sign — lempar error jelas. Saldo dicek sebelum sign: saldo ≥
+  `gasLimit × maxFeePerGas + value`.
+- **`src/presign.js` — pre-sign multi-varian** (`PRESIGN_VARIANTS=1`).
+  `/mintat` dan `/prefire` sign 3 varian fee dengan NONCE YANG SAMA:
+  low (fee kalkulasi), mid (maxFee ×3, priority ×2), high (maxFee ×2,
+  priority ×1). Tier yang melebihi cap dilewati dengan warning; kalau
+  semua tier melebihi cap, tidak ada yang di-sign. Saat fire,
+  `selectVariant` memilih varian termurah yang baseFee-nya masih ≤ 80%
+  dari maxFee varian itu; kalau tidak ada yang aman dan wallet tersedia,
+  sign ulang cepat dengan fee baru.
+- **`src/broadcast.js` — broadcast + bump.** Broadcast lewat semua RPC di
+  `RPC_URLS` sekaligus (kosong = RPC per-chain yang sudah ada); sukses kalau
+  salah satu menerima; error `already known` / `nonce too low` dari
+  endpoint lain diabaikan. Setelah broadcast, tunggu 1–2 blok: kalau belum
+  ada receipt, bump otomatis — tx baru dengan nonce SAMA, maxFee DAN
+  priority naik `BUMP_PCT`% (default 15%, minimal 10% dipaksa), sign ulang,
+  broadcast lagi, sampai `MAX_BUMP_ATTEMPTS` (default 3) dan tetap di bawah
+  cap. Kalau tx **revert**, alasan di-decode (replay di blok receipt) dan
+  bump BERHENTI — jangan bump tx yang revert.
+- **Trigger timestamp blok.** Kalau `MINT_START_TIMESTAMP` (unix detik)
+  di-set dan masih di masa depan, job prefire menunggu sampai timestamp
+  blok terbaru mencapainya (`waitForBlockTimestamp`), bukan jam lokal.
+  Kosong = perilaku lama (jam jadwal job).
+- **`DRY_RUN=1`** — `/mintat` / `/prefire` hanya sign lalu mengirim
+  ringkasan fee/gas/nonce per tier ke Telegram, TANPA broadcast dan TANPA
+  membuat job. RawTx tidak pernah ditampilkan.
+- **`/mint` biasa** tidak berubah, kecuali rumus fee-nya kini dari
+  `gas.js`. Opt-in bump untuk jalur live: `mintOne(..., { bump: true })`.
+- **Keamanan:** private key dan raw signed tx tidak pernah di-log atau
+  ditulis ke disk — hanya hash (dan prefix hash di ringkasan dry-run).
+  Test: `npm test` (43 test, termasuk `test/gas.test.js` dan
+  `test/presign.test.js`). Uji fork Anvil: lihat `docs/fork-test.md`.
+
+## 🛠 v2.1.0 — `/prefire` command (28 Nov 2026)
+
+Pre-assemble (pre-sign) a mint up front, for ANY project — the user only
+sends a link + date + time:
+
+- **`/prefire <time> | <url|contract> [amount] [wallets:all|N] [max:price]`**
+  — prepares and signs immediately, broadcasts at the scheduled time.
+- **Chain is auto-detected, never typed**: OpenSea slug/URL → chain from the
+  API resolve; bare `0x…` contract → `detectChainForContract` (eth_getCode
+  probe). If detection fails or is ambiguous, the bot refuses with a clear
+  message asking for the chain explicitly — never silently defaults to
+  ethereum.
+- **Two prepare modes**: *normal* (live simulation passes → estimated gas)
+  and *force* (simulation fails because the stage is not open yet, and a
+  public drop is configured → skip simulation, fixed gas 500000, same fee
+  markup as autoGas). The confirmation warns when force mode is used.
+- **Signed stages can never be pre-signed** (the signature only exists at
+  open): if there is no public mint to build, `/prefire` refuses and tells
+  the user to use `/mintat` instead. `/mintat` itself tries the prefire
+  path first (v2.2): pre-signable targets are signed at schedule time and
+  fire broadcast-only; signed-only targets fall back to the fetch-at-open
+  runner, and any other prepare failure refuses outright — no job is ever
+  saved that cannot run. A prefire-prepared `/mintat` job is marked FAILED
+  on bot restart ("kirim ulang /mintat"), same as `/prefire`.
+- **Signed rawTx lives in memory only** — never written to disk, jobs.json,
+  or logs (only the hash prefix is logged). On bot restart, any pending
+  prefire job is marked FAILED with "bot restart — kirim ulang /prefire".
+- **Shared mint builders** (`src/mint.js`): `buildMintTxRequest` (SeaDrop
+  public/merkle + generic detection), `simulateTx`, `forceGas`, and
+  `waitAndReport` are now shared by `/mint` and prefire; `/mint` behavior is
+  unchanged.
+
+## 🛠 v2.0.0 — bugfix release (28 Nov 2026)
+
+Fixes the five failures seen live on 28 Nov:
+
+1. **Slug resolution works without `OPENSEA_KEY`** — the OpenSea API v2 collections endpoint is now tried keyless first, then with the key, then the HTML scrape. A failed slug now tells you to paste the `0x…` contract directly.
+2. **`/mintat` accepts prefire-CLI syntax** — a leading `--at` / `--when` flag and surrounding quotes are stripped before parsing, and a naive ISO time (`2026-11-29T04:00`) is read as WIB, not UTC.
+3. **No more silent ethereum default** — a bare `0x…` contract with no chain is auto-detected by probing `eth_getCode` on every supported chain; ambiguous / not-found contracts error out with a clear message instead of firing on the wrong chain.
+4. **A failed confirmation send can no longer lose a job** — confirmations use `safeSend` and `streamMint` always starts, even if Telegram is unreachable at scheduling time. The status message inside `streamMint` is also failure-proof.
+5. **Jobs survive restarts** — jobs are persisted to `jobs.json` (metadata only, never keys) and re-armed on startup; past jobs are marked failed.
+6. **Polling self-heals** — `polling_error` now retries `startPolling` with backoff (3s → 10s → 30s → every 60s) until it succeeds.
+
 ## 📖 Contents
 - [✨ Features](#-features)
 - [🎨 Platforms](#-platforms)
@@ -124,8 +241,9 @@ npm run bot
 | Command | Shortcut | Action |
 |---------|:--------:|--------|
 | `/mint <target> [wallets:all\|N] [max:price]` | `/m` | detect → simulate → send → report |
-| `/mintat <time> \| <target> [wallets:all\|N] [max:price]` | `/ma` | schedule a mint for a time |
+| `/mintat <time> \| <target> [wallets:all\|N] [max:price]` | `/ma` | schedule a mint for a time — auto pre-signs at schedule time (broadcast-only at fire), falls back to fetch-at-open for signed-only stages |
 | `/mintopen <target> [wallets:all\|N] [max:price]` | `/mo` | poll on-chain open, mint the instant it opens (auto-locks price) |
+| `/prefire <time> \| <target> [wallets:all\|N] [max:price]` | `/pf` | pre-sign now, broadcast at the time (chain auto-detect; signed stages refused — use `/mintat`) |
 | `/check <target> [wallets:all\|N]` | `/c` | **dry run** — config, price, stages, per-wallet eligibility, links |
 | `/jobs` | — | list scheduled / running jobs |
 | `/cancel <id>` | — | cancel a scheduled or watching job |
