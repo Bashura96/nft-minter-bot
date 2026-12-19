@@ -55,7 +55,7 @@ test('mintWhenOpen v2.4: scatter skip prefire, langsung poll', async () => {
   const openAt = Math.floor(Date.now() / 1000) + 1;
   let prepareCalls = 0;
   const results = await mintWhenOpen({ ...target, source: 'scatter' }, wallets, () => {}, {
-    startAtUnix: openAt, maxPriceWei: 0n, pollMs: 10,
+    startAtUnix: openAt, maxPriceWei: 0n, pollMs: 10, earlyFetch: false,
     prepareMany: async () => { prepareCalls++; return []; },
     mintOne: async () => ({ status: 'success' }),
   });
