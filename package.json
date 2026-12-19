@@ -1,6 +1,6 @@
 {
   "name": "nft-minter-bot",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "Universal NFT minter Telegram bot — auto-detect mint fn/price/gas across EVM chains + Seadrop",
   "type": "module",
   "main": "src/bot.js",

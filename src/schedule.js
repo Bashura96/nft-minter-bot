@@ -1,14 +1,14 @@
 import { ethers } from 'ethers';
 import { fmtWIB } from './time.js';
 import { getProvider } from './chains.js';
-import { mintOne, mintMany } from './mint.js';
+import { mintOne } from './mint.js';
 import { detectSeadrop, getPublicDrop } from './seadrop.js';
 import { getSessionCookies } from './opensea-auth.js';
 import { getEligibleOpenWindow } from './opensea-drop.js';
 import { resolveTargetPrice, assertPriceProtection } from './price.js';
 import { prepareMany, fireManyBumped } from './prefire.js';
 import { prepareVariantMany } from './presign.js';
-import { isEarlyFetchTarget, prepareEarlyMany, EARLY_FETCH_LEAD_MS } from './earlyfetch.js';
+import { isEarlyFetchTarget, runEarlyFetchRace, EARLY_FETCH_LEAD_MS } from './earlyfetch.js';
 import { loadGasConfig } from './gas.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -158,7 +158,18 @@ export async function mintWhenOpen(target, wallets, onEvent = () => {}, opts = {
   const timeoutMs = opts.timeoutMs ?? 10 * 60 * 1000; // 10 min watch window (polling phase only)
   // Injectable for tests; defaults to the real engine. Prod behavior unchanged.
   const attemptMint = opts.mintOne ?? mintOne;
-  const attemptMany = opts.mintMany ?? mintMany;
+  // attemptMany dibangun dari attemptMint (bukan mintMany mentah) supaya
+  // injeksi mintOne di test berlaku dan error per wallet selalu tertangkap
+  // (mintMany 1 wallet melempar, yang bisa membatalkan fallback race).
+  const attemptMany = opts.mintMany ?? (async (t, ws, ev, o) => Promise.all(ws.map(async (w) => {
+    const tag = (e) => ev({ ...e, wallet: w.address });
+    try { return await attemptMint(t, w, tag, o); }
+    catch (e) {
+      const error = e.shortMessage || e.message;
+      tag({ stage: 'wallet_error', error });
+      return { wallet: w.address, status: 'error', error };
+    }
+  })));
 
   // Resolve the launch window. Prefer an explicit start (scheduled /ma). For
   // OpenSea drops, resolve the earliest stage THIS wallet is eligible for
@@ -310,32 +321,29 @@ export async function mintWhenOpen(target, wallets, onEvent = () => {}, opts = {
     // path and tokens are fresh at open. No-op for non-OpenSea targets.
     await prewarmOpensea(target, list, onEvent);
 
-    // v2.5.0: early-fetch signed payload (scatter/OS2). Polling signature
-    // paralel per wallet sejak wake (T-10m), sign begitu dapat, lalu
-    // busy-sleep + broadcast-only saat open. Wallet yang signature-nya
-    // tidak terbit sampai open+grace fallback ke mintOne setelah yang
-    // ready ter-fire (tidak menahan yang sudah siap).
-    if (earlyFetchEnabled && openAt * 1000 > Date.now() - (opts.earlyGraceMs ?? 30_000)) {
-      const prepareEarlyFn = opts.prepareEarlyMany ?? prepareEarlyMany;
-      const fireFn = opts.fireManyBumped ?? fireManyBumped;
+    // v2.6.0: early-fetch race (scatter/OS2). Pipeline per wallet
+    // independen: hedged polling signature (auth-first 1 RTT/poll) →
+    // sign dari precompute → broadcast+bump begitu open/signature terbit.
+    // Wallet lambat tidak menahan wallet ready (v2.5.0 Promise.all barrier
+    // adalah penyebab kalah talktomyhandnft). Fallback mintOne HANYA untuk
+    // wallet yang gagal sebelum broadcast (phase 'prepare'); yang sudah
+    // broadcast (phase 'fire') tidak pernah di-fallback (risiko dobel).
+    if (earlyFetchEnabled && openAt * 1000 > Date.now() - (opts.earlyGraceMs ?? 20_000)) {
+      const raceFn = opts.runEarlyFetchRace ?? runEarlyFetchRace;
       onEvent({ stage: 'early_preparing', wallets: list.length, leadMs: openAt * 1000 - Date.now() });
-      const prepared = await prepareEarlyFn(target, list, onEvent, {
+      const raced = await raceFn(target, list, onEvent, {
         maxPriceWei, cfg: opts.cfg, openAtMs: openAt * 1000, signal: opts.signal,
       });
-      const ready = prepared.filter((p) => p.status !== 'error');
-      if (ready.length > 0) {
-        onEvent({ stage: 'prefire_ready', ready: ready.length, failed: prepared.length - ready.length, early: true });
-        await busySleepUntil(openAt * 1000, opts.signal);
-        onEvent({ stage: 'broadcasting', count: ready.length });
-        const fired = await fireFn(prepared, list, onEvent, { cfg: opts.cfg });
-        const failedIdx = prepared.map((p, i) => (p.status === 'error' ? i : -1)).filter((i) => i >= 0);
-        if (failedIdx.length === 0) return fired;
-        // Fallback wallet gagal early-fetch via jalur lama (fetch-at-open).
-        const fallback = await attemptMany(target, failedIdx.map((i) => list[i]), onEvent, { ...opts, maxPriceWei });
-        failedIdx.forEach((idx, k) => { fired[idx] = fallback[k]; });
-        return fired;
+      const fallbackIdx = raced
+        .map((r, i) => (r.status === 'error' && r.phase === 'prepare' ? i : -1))
+        .filter((i) => i >= 0);
+      if (fallbackIdx.length === 0) return raced;
+      if (fallbackIdx.length === list.length) {
+        onEvent({ stage: 'early_fallback', reason: raced[0]?.error || 'early-fetch gagal semua wallet' });
       }
-      onEvent({ stage: 'early_fallback', reason: prepared[0]?.error || 'early-fetch gagal semua wallet' });
+      const fallback = await attemptMany(target, fallbackIdx.map((i) => list[i]), onEvent, { ...opts, maxPriceWei });
+      fallbackIdx.forEach((idx, k) => { raced[idx] = fallback[k]; });
+      return raced;
     }
 
     // v2.4.0: pre-sign in parallel (force mode when stage not open yet,

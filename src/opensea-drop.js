@@ -60,14 +60,47 @@ const QUERY_TEXTS = {
   MintQuery: `query MintQuery($slug: String!) { collectionBySlug(slug: $slug) { __typename name isVerified address chain { identifier } imageUrl } }`,
 };
 
-async function persistedQuery(operationName, hash, variables, cookie) {
+// Sampel offset jam server (header Date) vs jam lokal: offset = server -
+// lokal. Dipakai earlyfetch untuk mengoreksi fire time kalau jam HP meleset
+// >2 detik dari server OpenSea. Resolusi header Date 1 detik, jadi hanya
+// koreksi kasar — median beberapa sampel.
+const serverOffsetSamples = [];
+export function noteServerDate(dateHeader, sentAtMs, receivedAtMs) {
+  const serverMs = Date.parse(dateHeader || '');
+  if (Number.isNaN(serverMs)) return null;
+  const offset = serverMs + 500 - (sentAtMs + receivedAtMs) / 2;
+  serverOffsetSamples.push(offset);
+  if (serverOffsetSamples.length > 21) serverOffsetSamples.shift();
+  return offset;
+}
+export function getServerOffsetMs() {
+  if (serverOffsetSamples.length < 3) return null;
+  const sorted = [...serverOffsetSamples].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+export function __resetServerOffset() { serverOffsetSamples.length = 0; }
+
+// Pre-warm koneksi TLS ke gql.opensea.io supaya poll pertama di jendela
+// panas tidak membayar handshake. Best-effort, tidak pernah throw.
+export async function warmOpenseaConnection() {
+  try {
+    const sentAt = Date.now();
+    const r = await fetch(`${GQL}?app_id=os2-web`, { headers: HEADERS });
+    noteServerDate(r.headers.get('date'), sentAt, Date.now());
+    await r.text().catch(() => '');
+  } catch { /* abaikan */ }
+}
+
+async function persistedQuery(operationName, hash, variables, cookie, signal) {
   const headers = cookie ? { ...HEADERS, cookie } : HEADERS;
   const ext = JSON.stringify({ persistedQuery: { sha256Hash: hash, version: 1 } });
   const url =
     `${GQL}?app_id=os2-web&operationName=${operationName}` +
     `&variables=${encodeURIComponent(JSON.stringify(variables))}` +
     `&extensions=${encodeURIComponent(ext)}`;
-  const r = await fetch(url, { headers });
+  const sentAt = Date.now();
+  const r = await fetch(url, { headers, signal });
+  noteServerDate(r.headers.get('date'), sentAt, Date.now());
   if (r.ok) return await r.json();
 
   // Hash may be retired (frontend redeploy). Fall back to APQ registration:
@@ -82,6 +115,7 @@ async function persistedQuery(operationName, hash, variables, cookie) {
   const pr = await fetch(GQL, {
     method: 'POST',
     headers,
+    signal,
     body: JSON.stringify({
       operationName,
       query: text,
@@ -197,7 +231,7 @@ export async function getCollectionMeta(slug) {
 // Returns { to, data, value, networkId } ready to sign+send, or throws with the
 // OpenSea error typename (e.g. DropNotMintingError, InsufficientFundError,
 // wallet-not-eligible) so callers can surface a precise reason.
-export async function buildOpenseaMint({ slug, minterAddress, contract, chain, tokenId = '0', quantity = 1, cookie }) {
+export async function buildOpenseaMint({ slug, minterAddress, contract, chain, tokenId = '0', quantity = 1, cookie, signal }) {
   const osc = osChain(chain);
   const variables = {
     address: minterAddress,
@@ -205,7 +239,7 @@ export async function buildOpenseaMint({ slug, minterAddress, contract, chain, t
     fromAssets: [{ asset: { chain: osc, contractAddress: NATIVE } }],
     toAssets: [{ asset: { chain: osc, contractAddress: contract, tokenId: String(tokenId) }, quantity: String(quantity) }],
   };
-  const j = await persistedQuery('MintActionTimelineQuery', HASHES.mintTimeline, variables, cookie);
+  const j = await persistedQuery('MintActionTimelineQuery', HASHES.mintTimeline, variables, cookie, signal);
   const swap = j?.data?.swap;
   const actions = swap?.actions || [];
   const mintAction = actions.find((a) => a.__typename === 'MintAction' && a.transactionSubmissionData);
@@ -259,6 +293,7 @@ const OS_ERROR_MEANINGS = {
   InsufficientMintsRemainingError: 'jatah mint habis (sudah mint maksimal)',
   DropNotMintingError: 'stage belum buka',
   DropStageNotActiveError: 'stage belum aktif',
+  MinterNotEligibleForActiveDropStageError: 'stage aktif sekarang bukan stage wallet ini / belum ada stage aktif',
   NotEligibleError: 'wallet tidak eligible',
   InsufficientFundError: 'saldo tidak cukup',
 };

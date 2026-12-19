@@ -813,9 +813,10 @@ bot.onText(/^\/(?:mintat|ma)\s+([\s\S]+)/, guard(async (msg, match) => {
     return;
   }
 
-  // Fallback: signed-only stage / scatter / OS2 — v2.5.0 early-fetch polls
-  // the server signature from T-10m and pre-signs as soon as it is issued;
-  // only if it is issued exactly at open does it fall back to fetch-at-open.
+  // Signed-only stage / scatter / OS2 — v2.6.0 race: hedged polling
+  // signature (auth-first) dari T-10m, sign dari precompute, broadcast
+  // per wallet begitu open/signature terbit. OpenSea sering baru
+  // menerbitkan signature saat stage aktif, jadi ini lomba latensi.
   await safeSend(msg.chat.id, [
     `🗓 *Job #${job.id} dijadwalkan*`,
     '━━━━━━━━━━━━━━━━━━━━',
@@ -823,7 +824,7 @@ bot.onText(/^\/(?:mintat|ma)\s+([\s\S]+)/, guard(async (msg, match) => {
     `🔗 ${target.chain}  ·  🎯 × ${job.amount}  ·  👛 ${chosen.length} wallet`,
     ...(protectText ? [protectText] : []),
     `⏰ ${fmtWIB(whenUnix)}`,
-    '🔏 signed/scatter/OS2: signature di-fetch duluan mulai T-10m, pre-sign begitu terbit — broadcast-only saat buka.',
+    '🔏 signed/scatter/OS2: polling signature rapat mulai T-10m (hedged, auth-first), sign+broadcast secepatnya begitu terbit — per wallet, tanpa nunggu wallet lain.',
   ].join('\n'), { parse_mode: 'Markdown' });
 
   startMintJob(job, target, chosen, {
